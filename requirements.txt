@@ -1,0 +1,8 @@
+openai
+anthropic
+google-generativeai
+rumps; sys_platform == 'darwin'
+pystray; sys_platform == 'win32'
+pyperclip
+keyboard
+tkinter
