@@ -26,6 +26,43 @@ except Exception as e:
     # We can't proceed without ai_rewrite
     sys.exit(1)
 
+def check_accessibility():
+    """Verify if the app has Accessibility permissions."""
+    try:
+        # Use ApplicationServices for more reliable permission checking on macOS
+        from ApplicationServices import AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
+        trusted = AXIsProcessTrusted()
+        if not trusted:
+            logging.warning("App is not trusted for Accessibility.")
+            # This triggers the system prompt
+            AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
+            return False
+        return True
+    except Exception as e:
+        logging.error(f"Accessibility check error: {e}")
+        # Fallback to Quartz if ApplicationServices isn't available
+        try:
+            trusted = Quartz.AXIsProcessTrusted()
+            return trusted
+        except:
+            return True # Assume true to avoid blocking if check fails
+
+def get_target_application():
+    """Find the application that should receive the paste (skipping our own)."""
+    from AppKit import NSWorkspace
+    workspace = NSWorkspace.sharedWorkspace()
+    front_app = workspace.frontmostApplication()
+    
+    # List of bundle identifiers to skip (our own and common coding tools)
+    skip_list = ["com.structcrew.airewrite", "com.google.antigravity", "com.apple.Terminal"]
+    
+    if front_app and front_app.bundleIdentifier() not in skip_list:
+        return front_app
+        
+    # If frontmost is us, look for the next one in the running apps list that is 'active'
+    # Fallback: Just return the frontmost and hope for the best if we can't find a better one
+    return front_app
+
 def resource_path(relative_path):
     """ Get absolute path to resource, works for dev and for PyInstaller """
     try:
@@ -53,11 +90,11 @@ def send_key_combination(key_code, mask):
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
 
 def native_copy():
-    # 8 is 'c', kCGEventFlagMaskCommand is 1 << 20
+    # CMD+C
     send_key_combination(8, Quartz.kCGEventFlagMaskCommand)
 
 def native_paste():
-    # 9 is 'v'
+    # Reverting to native Quartz event pasting as requested
     send_key_combination(9, Quartz.kCGEventFlagMaskCommand)
 
 CONFIG_PATH = os.path.expanduser("~/.ai_rewrite_config.json")
@@ -78,6 +115,7 @@ class AIRewriteMenuBar(rumps.App):
         self.btn_quick = rumps.MenuItem("⚡ Quick Fix", callback=self.quick_fix)
         self.btn_pro = rumps.MenuItem("✨ Make Professional", callback=self.make_professional)
         self.btn_coherent = rumps.MenuItem("📝 Make Coherent", callback=self.make_coherent)
+        self.btn_roast = rumps.MenuItem("🔥 Roast & Counter", callback=self.make_roast)
         self.btn_custom = rumps.MenuItem("✏️ Custom Instructions...", callback=self.custom_instructions)
         
         self.history_submenu = rumps.MenuItem("📋 Clipboard History")
@@ -96,6 +134,7 @@ class AIRewriteMenuBar(rumps.App):
             self.btn_quick,
             self.btn_pro,
             self.btn_coherent,
+            self.btn_roast,
             self.btn_custom,
             None,
             self.history_submenu,
@@ -118,6 +157,12 @@ class AIRewriteMenuBar(rumps.App):
             self.update_clipboard_menu()
             # Trigger background check using CACHED keys (lightweight)
             self._bg_test_keys(force_refresh=False)
+            
+            # Check for accessibility permissions
+            if not check_accessibility():
+                rumps.alert("Permissions Required", 
+                            "AI Rewrite needs Accessibility permissions to paste text into other apps.\n\n"
+                            "Please ensure 'AI Rewrite' is enabled in: \nSystem Settings > Privacy & Security > Accessibility.")
         except Exception as e:
             logging.error(f"Startup tasks failed: {e}")
     
@@ -129,6 +174,13 @@ class AIRewriteMenuBar(rumps.App):
         except (FileNotFoundError, json.JSONDecodeError):
             return DEFAULT_MODEL
     
+    def toggle_thinking(self, busy):
+        """Update menu bar title to show status."""
+        if busy:
+            self.title = "AI (Thinking...)"
+        else:
+            self.title = "AI"
+
     def save_config(self, model):
         config = {"model": model}
         with open(CONFIG_PATH, "w") as f:
@@ -145,13 +197,25 @@ class AIRewriteMenuBar(rumps.App):
 
     def _update_status_labels(self):
         """Update model labels based on connectivity status."""
+        logging.info(f"Updating status labels: {self.model_status}")
         for model, status in self.model_status.items():
             if model in self.items_model:
-                emoji = "🟢" if status == "Working" else "🔴"
                 item = self.items_model[model]
-                # Keep text part
-                clean_name = item.title[2:] if item.title[0] in ["⚪", "🟢", "🔴"] else item.title
+                emoji = "🟢" if status == "Working" else "🔴"
+                
+                # Extract clean name (everything after the first space/emoji)
+                title = item.title
+                if title[0] in ["⚪", "🟢", "🔴"]:
+                    clean_name = title.split(" ", 1)[1] if " " in title else title[1:].strip()
+                else:
+                    clean_name = title
+                
                 item.title = f"{emoji} {clean_name}"
+                logging.info(f"Updated {model} label to {item.title}")
+        
+        # Also update the main model label
+        if hasattr(self, 'model_label'):
+            self.model_label.title = "Current Model: " + self.current_model.title()
     
     def select_gemini(self, _):
         self.save_config("gemini")
@@ -170,27 +234,47 @@ class AIRewriteMenuBar(rumps.App):
     
     def _copy_process_paste(self, style, custom_prompt=None):
         """Copy selection, process with AI, paste result."""
+        # Capture the target app immediately upon menu click
+        target_app = get_target_application()
+        
         def worker():
             logging.info(f"Starting rewrite flow: style={style}")
+            logging.info(f"Target app captured: {target_app.localizedName() if target_app else 'Unknown'}")
             
-            # Step 0: Small delay to let menu close and focus return to app
-            time.sleep(0.3)
+            # Step 0: Small delay to let menu close
+            self.toggle_thinking(True)
+            time.sleep(0.8) 
             
-            # Step 1: Copy selected text
+            # Step 1: Backup current clipboard and Copy selected text
             try:
+                # Store old clipboard to restore it later
+                original_clipboard = ai_rewrite.get_clipboard()
+                
+                # Trigger Copy
                 native_copy()
                 logging.info("Sent native Copy command.")
+                
+                # Wait for clipboard to change from its current state (if it was filled)
+                # or just wait for it to be non-empty.
+                input_text = ""
+                max_retries = 10
+                for i in range(max_retries):
+                    time.sleep(0.15)
+                    input_text = ai_rewrite.get_clipboard()
+                    # We look for a change or at least a non-empty string if it was different
+                    if input_text and input_text != original_clipboard:
+                        break
+                    # If we already had something, but it's been long enough, maybe the copy didn't do anything
+                    # So we retry copy
+                    if i in [3, 6]:
+                        native_copy()
             except Exception as e:
                 logging.error(f"Copy exception: {e}")
                 return
-
-            time.sleep(0.5)
             
-            # Step 2: Get clipboard text
-            input_text = ai_rewrite.get_clipboard()
-            if not input_text:
-                logging.warning("No text found in clipboard.")
-                rumps.notification("AI Rewrite", "Nothing Found", "Select some text and try again.")
+            if not input_text or not input_text.strip():
+                logging.warning("No text found in clipboard after retries.")
+                rumps.notification("AI Rewrite", "No Text Detected", "Select text and try again.")
                 return
             
             logging.info(f"Processing input (len={len(input_text)}): '{input_text[:50]}...'")
@@ -212,16 +296,49 @@ class AIRewriteMenuBar(rumps.App):
                 logging.info(f"AI processing complete with {provider}. Output: '{rewritten[:50]}...'")
                 
                 # Step 4: Set result and paste
+                logging.info(f"Setting clipboard to rewritten text (len={len(rewritten)})")
                 ai_rewrite.set_clipboard(rewritten)
-                time.sleep(0.6) # Increased delay
+                
+                # Check if clipboard actually has the new text
+                verify_text = ai_rewrite.get_clipboard()
+                if verify_text == rewritten:
+                    logging.info("Clipboard verification: Success")
+                else:
+                    logging.error("Clipboard verification: FAILED (mismatch)")
+
+                # Force activation of target app
+                if target_app:
+                    logging.info(f"Activating {target_app.localizedName()} for paste.")
+                    target_app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+                    time.sleep(1.0) # Longer wait for activation
+                
+                # Double check frontmost application
+                try:
+                    current_front = NSWorkspace.sharedWorkspace().frontmostApplication()
+                    logging.info(f"Frontmost app BEFORE PASTE: {current_front.localizedName() if current_front else 'Unknown'}")
+                except Exception as e:
+                    logging.error(f"Failed to check frontmost app: {e}")
+
+                time.sleep(0.5)
                 native_paste()
-                logging.info("Sent native Paste command.")
-                rumps.notification("AI Rewrite", "✓ Done", f"Rewritten using {provider.title()}.")
+                logging.info("Sent native Paste command (Quartz).")
+                rumps.notification("AI Rewrite", "✓ Done", f"Pasted using {provider.title()}.")
+                
+                # Step 5: Restore original clipboard
+                if original_clipboard:
+                    # Conservative 2-second delay to ensure the OS and target app 
+                    # have fully processed the paste event before swapping the clipboard back.
+                    time.sleep(2.0) 
+                    ai_rewrite.set_clipboard(original_clipboard)
+                    logging.info("Restored original clipboard.")
+                
                 self.update_clipboard_menu()
                 
             except Exception as e:
                 logging.error(f"AI execution exception: {e}")
                 rumps.alert("Execution Error", str(e))
+            finally:
+                self.toggle_thinking(False)
 
         # Run in background to keep UI alive
         threading.Thread(target=worker, daemon=True).start()
@@ -271,6 +388,10 @@ class AIRewriteMenuBar(rumps.App):
     def make_coherent(self, _):
         """Clean up and make coherent."""
         self._copy_process_paste("coherent")
+    
+    def make_roast(self, _):
+        """Counter and roast the text."""
+        self._copy_process_paste("roast")
     
     def custom_instructions(self, _):
         """Show dialog for custom instructions."""

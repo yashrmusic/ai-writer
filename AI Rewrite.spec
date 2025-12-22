@@ -9,7 +9,7 @@ a = Analysis(
     datas=[
         ('assets/icon.png', 'assets'),
     ],
-    hiddenimports=['AppKit', 'rumps', 'openai', 'anthropic', 'google.generativeai', 'groq', 'dotenv'],
+    hiddenimports=['AppKit', 'rumps', 'openai', 'anthropic', 'google.generativeai', 'groq', 'dotenv', 'Quartz', 'ApplicationServices'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

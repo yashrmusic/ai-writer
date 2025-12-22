@@ -178,32 +178,50 @@ def load_model_from_config():
 import platform
 
 def get_clipboard():
-    """Read text from system clipboard."""
+    """Read text from system clipboard using pbpaste on macOS."""
+    if platform.system() == "Darwin":
+        try:
+            result = subprocess.check_output(['pbpaste'], text=True, timeout=2)
+            return result
+        except: return ""
     try:
         import pyperclip
         return pyperclip.paste()
-    except ImportError:
-        if platform.system() == "Darwin":
-            try:
-                result = subprocess.check_output(['pbpaste'], text=True)
-                return result
-            except: return ""
-        return ""
+    except: return ""
 
 def set_clipboard(text):
-    """Write text to system clipboard."""
+    """Write text to system clipboard using pbcopy on macOS."""
+    if platform.system() == "Darwin":
+        try:
+            process = subprocess.Popen(['pbcopy'], stdin=subprocess.PIPE)
+            process.communicate(input=text.encode('utf-8'))
+            return True
+        except: return False
     try:
         import pyperclip
         pyperclip.copy(text)
         return True
-    except ImportError:
-        if platform.system() == "Darwin":
-            try:
-                process = subprocess.Popen(['pbcopy'], stdin=subprocess.PIPE)
-                process.communicate(input=text.encode('utf-8'))
-                return True
-            except: return False
-        return False
+    except: return False
+
+def activate_front_app():
+    """Focuses the previously active application."""
+    applescript = 'tell application "System Events" to set frontmost of first process whose frontmost is true to true'
+    # More specifically, if we know the app name we could use that. 
+    # But often the goal is just to "switch back" after the menu closes.
+    try:
+        subprocess.run(['osascript', '-e', 'tell application "System Events" to key code 48 using {command down}'], capture_output=True) # Cmd+Tab
+    except:
+        pass
+
+def applescript_copy():
+    """Send Cmd+C via AppleScript."""
+    script = 'tell application "System Events" to keystroke "c" using command down'
+    subprocess.run(['osascript', '-e', script])
+
+def applescript_paste():
+    """Send Cmd+V via AppleScript."""
+    script = 'tell application "System Events" to keystroke "v" using command down'
+    subprocess.run(['osascript', '-e', script])
 
 def show_notification(title, message):
     """Show cross-platform notification."""
@@ -228,7 +246,8 @@ def get_instruction(style):
         "reply": "Read the following message and generate a helpful, appropriate reply. The reply should be natural and address the key points in the message.",
         "shorter": "Shorten the following text while retaining the core message.",
         "email": "Rewrite this as a professional email. Be polite, clear, and appropriately formal. Fix grammar.",
-        "chat": "Rewrite this as a casual, friendly message suitable for chat apps. Keep it concise and natural."
+        "chat": "Rewrite this as a casual, friendly message suitable for chat apps. Keep it concise and natural.",
+        "roast": "Counter-argue the following text. Identify the main points and provide strong, witty, and sharp rebuttals for each. Support the opposing side of the debate with persuasive language and style. Roast the logic of the original text."
     }
     return prompts.get(style, prompts["coherent"])
 
