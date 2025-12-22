@@ -6,17 +6,164 @@ import subprocess
 import logging
 
 # --- Configuration ---
-# set these env vars in your ~/.zshrc or replace them with strings here if you want to hardcode them.
-OPENAI_API_KEY = "YOUR_OPENAI_API_KEY"
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY") 
-GEMINI_API_KEY = "YOUR_GEMINI_API_KEY"
+# API Keys: Set these as environment variables or in a .env file in the same directory as this script.
+def get_gopass_key(path):
+    """Retrieve key from gopass without prompts."""
+    try:
+        # Use absolute path to gopass since Finder-launched apps have limited PATH
+        gopass_path = '/opt/homebrew/bin/gopass'
+        # Pass HOME so gopass can find its config
+        env = os.environ.copy()
+        env['HOME'] = os.path.expanduser('~')
+        result = subprocess.run(
+            [gopass_path, 'show', '--password', path], 
+            capture_output=True, text=True, timeout=10, env=env
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+        else:
+            logging.warning(f"gopass failed for {path}: {result.stderr}")
+    except Exception as e:
+        logging.error(f"gopass exception for {path}: {e}")
+    return None
+
+def load_keys(force_refresh=False):
+    """Load keys from Cache, Env, .env, or Gopass."""
+    cache_path = os.path.expanduser("~/.ai_rewrite_keys.json")
+    
+    # Try Cache first if not forcing refresh
+    if not force_refresh and os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r") as f:
+                import json
+                cache = json.load(f)
+                return (
+                    cache.get("openai"),
+                    cache.get("anthropic"),
+                    cache.get("gemini"),
+                    cache.get("groq"),
+                    cache.get("cohere")
+                )
+        except:
+            pass
+
+    # Ensure env is loaded
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(os.path.join(os.path.dirname(__file__), '.env'))
+    except ImportError:
+        pass
+
+    openai = os.getenv("OPENAI_API_KEY")
+    anthropic = os.getenv("ANTHROPIC_API_KEY")
+    gemini = os.getenv("GEMINI_API_KEY")
+    groq = os.getenv("GROQ_API_KEY")
+    cohere = os.getenv("COHERE_API_KEY")
+    
+    # Check Gopass for missing keys if we are refreshing or they are empty
+    if force_refresh or not any([openai, anthropic, gemini, groq, cohere]):
+        logging.info("Refreshing keys from Gopass...")
+        if not gemini: gemini = get_gopass_key("api/gemini")
+        if not openai: openai = get_gopass_key("api/openai")
+        if not anthropic: anthropic = get_gopass_key("api/anthropic")
+        if not groq: groq = get_gopass_key("api/groq")
+        if not cohere: cohere = get_gopass_key("api/cohere")
+        
+        # Save to cache
+        try:
+            with open(cache_path, "w") as f:
+                import json
+                json.dump({
+                    "openai": openai,
+                    "anthropic": anthropic,
+                    "gemini": gemini,
+                    "groq": groq,
+                    "cohere": cohere
+                }, f)
+        except:
+            pass
+    
+    return openai, anthropic, gemini, groq, cohere
+
+def test_all_keys(force_refresh=True):
+    """Tests all available keys and returns a report."""
+    results = {}
+    test_prompt = "Say 'OK'"
+    system_prompt = "Test mode."
+    
+    # Reload keys (force refresh only when requested)
+    global OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, COHERE_API_KEY
+    OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, COHERE_API_KEY = load_keys(force_refresh=force_refresh)
+    
+    providers = {
+        "gemini": call_gemini,
+        "openai": call_openai,
+        "groq": call_groq,
+        "claude": call_anthropic,
+        "cohere": call_cohere
+    }
+    
+    for name, func in providers.items():
+        try:
+            logging.info(f"Testing {name}...")
+            res = func(test_prompt, system_prompt)
+            if res and "Error" not in res:
+                results[name] = "Working"
+                logging.info(f"{name} test passed.")
+            else:
+                results[name] = f"Failed: {res[:50]}..."
+                logging.warning(f"{name} test failed: {res}")
+        except Exception as e:
+            results[name] = f"Exception: {str(e)[:50]}"
+            logging.error(f"{name} test exception: {e}")
+            
+    return results
+
+try:
+    OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, COHERE_API_KEY = load_keys()
+except Exception:
+    OPENAI_API_KEY = ANTHROPIC_API_KEY = GEMINI_API_KEY = GROQ_API_KEY = COHERE_API_KEY = None
 
 # Default Models
 MODEL_OPENAI = "gpt-4o"
 MODEL_CLAUDE = "claude-3-5-sonnet-20240620"
-MODEL_GEMINI = "gemini-flash-latest"
+MODEL_GEMINI = "gemini-2.0-flash-lite"
+MODEL_GROQ = "llama-3.3-70b-versatile"
+MODEL_COHERE = "command-r-plus-08-2024"
 
 CONFIG_PATH = os.path.expanduser("~/.ai_rewrite_config.json")
+HISTORY_PATH = os.path.expanduser("~/.ai_rewrite_history.json")
+
+class HistoryManager:
+    """Manages internal log of rewrites."""
+    @staticmethod
+    def log(original, rewritten, style, model):
+        try:
+            import json
+            import time
+            os.makedirs(os.path.dirname(HISTORY_PATH), exist_ok=True)
+            
+            entry = {
+                "timestamp": time.time(),
+                "time_human": time.ctime(),
+                "style": style,
+                "model": model,
+                "original": original,
+                "rewritten": rewritten
+            }
+            
+            history = []
+            if os.path.exists(HISTORY_PATH):
+                with open(HISTORY_PATH, "r") as f:
+                    history = json.load(f)
+            
+            history.insert(0, entry)  # Newest first
+            history = history[:100]  # Keep last 100
+            
+            with open(HISTORY_PATH, "w") as f:
+                json.dump(history, f, indent=2)
+        except Exception as e:
+            logging.error(f"History logging failed: {e}")
 
 def load_model_from_config():
     """Load the selected model from the menu bar app config."""
@@ -93,8 +240,8 @@ def detect_app_context():
         logging.info(f"Detected app: {result}")
         
         # Map apps to context
-        email_apps = ["Mail", "Outlook", "Spark", "Gmail", "Mailspring", "Airmail"]
-        chat_apps = ["WhatsApp", "Messages", "Slack", "Telegram", "Discord", "Signal", "Microsoft Teams"]
+        email_apps = ["Mail", "Outlook", "Spark", "Gmail", "Mailspring", "Airmail", "Superhuman"]
+        chat_apps = ["WhatsApp", "Messages", "Slack", "Telegram", "Discord", "Signal", "Microsoft Teams", "Slack"]
         
         for app in email_apps:
             if app.lower() in result.lower():
@@ -322,6 +469,50 @@ def call_gemini(text, system_prompt):
     except Exception as e:
         return f"Gemini Error: {str(e)}"
 
+def call_groq(text, system_prompt):
+    try:
+        from groq import Groq
+    except ImportError:
+        return "Error: 'groq' module not found. Run: pip3 install groq"
+
+    if not GROQ_API_KEY:
+        return "Error: GROQ_API_KEY not found."
+
+    client = Groq(api_key=GROQ_API_KEY)
+    try:
+        chat_completion = client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": system_prompt + "\n\nIMPORTANT: Output ONLY the rewritten text. No quotes/preamble."},
+                {"role": "user", "content": text}
+            ],
+            model=MODEL_GROQ,
+        )
+        return chat_completion.choices[0].message.content.strip()
+    except Exception as e:
+        return f"Groq Error: {str(e)}"
+
+def call_cohere(text, system_prompt):
+    try:
+        import cohere
+    except ImportError:
+        return "Error: 'cohere' module not found. Run: pip3 install cohere"
+
+    if not COHERE_API_KEY:
+        return "Error: COHERE_API_KEY not found."
+
+    client = cohere.ClientV2(api_key=COHERE_API_KEY)
+    try:
+        response = client.chat(
+            model=MODEL_COHERE,
+            messages=[
+                {"role": "system", "content": system_prompt + "\n\nIMPORTANT: Output ONLY the rewritten text. No quotes/preamble."},
+                {"role": "user", "content": text}
+            ]
+        )
+        return response.message.content[0].text.strip()
+    except Exception as e:
+        return f"Cohere Error: {str(e)}"
+
 import logging
 import subprocess
 
@@ -332,62 +523,16 @@ logging.basicConfig(filename=log_file, level=logging.DEBUG,
 
 # ... (Configuration block remains, assume Imports are at top)
 
-def main():
-    logging.info("Script started")
-    parser = argparse.ArgumentParser(description="AI Rewrite - Universal")
-    parser.add_argument("text", nargs="?", help="Text to rewrite.")
-    parser.add_argument("--quick", "-q", action="store_true", help="Quick fix mode (no popup)")
-    parser.add_argument("--menu", action="store_true", help="Menu mode (show options)")
-    parser.add_argument("--clipboard", "-c", action="store_true", help="Clipboard mode (read/write clipboard)")
-    parser.add_argument("--style", "-s", default="coherent", help="Rewrite style.")
-    parser.add_argument("--model", "-m", choices=["openai", "claude", "gemini"], help="Force specific model.")
-    parser.add_argument("--custom-prompt", help="Custom instruction for AI.")
-    args = parser.parse_args()
-
-    # Get input text
-    input_text = args.text
-    
-    if args.clipboard:
-        # Clipboard mode: read from clipboard
-        input_text = get_clipboard()
-        logging.info("Clipboard mode: reading from clipboard")
-    elif not input_text and not sys.stdin.isatty():
-        input_text = sys.stdin.read()
-    
+def perform_rewrite(input_text, style="coherent", model=None, custom_prompt=None):
+    """Core rewrite logic, returns (rewritten_text, used_provider) or (None, None)."""
     if not input_text or not input_text.strip():
         logging.error("No input text provided")
-        if args.clipboard:
-            show_notification("AI Rewrite", "No text in clipboard!")
-        else:
-            print("Error: No text selected") 
-        return
+        return None, None
 
-    logging.info(f"Input text length: {len(input_text)}")
+    # Get provider from config if not forced
+    provider = model if model else load_model_from_config()
+    logging.info(f"Using provider: {provider}")
 
-    # Get provider from config
-    provider = args.model if args.model else load_model_from_config()
-    logging.info(f"Provider: {provider}")
-
-    # Determine mode and style
-    custom_prompt = None
-    
-    if args.quick:
-        # Quick mode: instant grammar/coherence fix, no popup
-        style = "coherent"
-        logging.info("Quick mode: coherent fix")
-    elif args.menu:
-        # Menu mode: show options + custom prompt
-        style, custom_prompt = show_menu_with_custom_prompt()
-        if not style:
-            sys.stdout.write(input_text)  # User cancelled
-            return
-        logging.info(f"Menu mode: style={style}, custom={custom_prompt}")
-    else:
-        # Default: use provided style or coherent
-        style = args.style
-        if args.custom_prompt:
-            custom_prompt = args.custom_prompt
-    
     # Get prompt
     if custom_prompt:
         system_prompt = f"Follow this instruction for the text: {custom_prompt}"
@@ -398,27 +543,96 @@ def main():
     system_prompt += "\n\nIMPORTANT: Output ONLY the result. No quotes, preambles, or explanations."
     
     rewritten_text = ""
-    if provider == "openai":
-        rewritten_text = call_openai(input_text, system_prompt)
-    elif provider == "claude":
-        rewritten_text = call_anthropic(input_text, system_prompt)
-    elif provider == "gemini":
-        rewritten_text = call_gemini(input_text, system_prompt)
     
-    logging.info(f"Result length: {len(rewritten_text) if rewritten_text else 0}")
+    # Priority list for fallback (Groq first since Gemini has quota issues)
+    providers = ["groq", "gemini", "cohere", "openai", "claude"]
+    if provider in providers:
+        providers.remove(provider)
+        providers.insert(0, provider)
+    
+    for current_provider in providers:
+        logging.info(f"Attempting rewrite with {current_provider}")
+        try:
+            if current_provider == "openai":
+                res = call_openai(input_text, system_prompt)
+            elif current_provider == "claude":
+                res = call_anthropic(input_text, system_prompt)
+            elif current_provider == "gemini":
+                res = call_gemini(input_text, system_prompt)
+            elif current_provider == "groq":
+                res = call_groq(input_text, system_prompt)
+            elif current_provider == "cohere":
+                res = call_cohere(input_text, system_prompt)
+            else:
+                res = ""
+            
+            if res and not res.startswith("Error"):
+                rewritten_text = res
+                provider = current_provider
+                logging.info(f"Success with {current_provider}")
+                break
+            else:
+                logging.warning(f"{current_provider} failed: {res}")
+        except Exception as e:
+            logging.error(f"{current_provider} exception: {e}")
+            continue
 
-    if not rewritten_text:
-         logging.warning("Rewritten text was empty, falling back to original")
-         if args.clipboard:
-             show_notification("AI Rewrite", "Failed - text unchanged")
-         else:
-             sys.stdout.write(input_text)
+    if rewritten_text:
+        HistoryManager.log(input_text, rewritten_text, style, provider)
+        return rewritten_text, provider
+    
+    return None, None
+
+def main():
+    logging.info("Script started via CLI")
+    parser = argparse.ArgumentParser(description="AI Rewrite - Universal")
+    parser.add_argument("text", nargs="?", help="Text to rewrite.")
+    parser.add_argument("--quick", "-q", action="store_true", help="Quick fix mode (no popup)")
+    parser.add_argument("--menu", action="store_true", help="Menu mode (show options)")
+    parser.add_argument("--test-keys", action="store_true", help="Test all API keys and exit")
+    parser.add_argument("--clipboard", "-c", action="store_true", help="Clipboard mode (read/write clipboard)")
+    parser.add_argument("--style", "-s", default="coherent", help="Rewrite style.")
+    parser.add_argument("--model", "-m", choices=["openai", "claude", "gemini", "groq", "cohere"], help="Force specific model.")
+    parser.add_argument("--custom-prompt", help="Custom instruction for AI.")
+    args = parser.parse_args()
+
+    if args.test_keys:
+        import json
+        results = test_all_keys()
+        print(json.dumps(results, indent=2))
+        return
+
+    # Get input text
+    input_text = args.text
+    
+    if args.clipboard:
+        input_text = get_clipboard()
+    elif not input_text and not sys.stdin.isatty():
+        input_text = sys.stdin.read()
+    
+    if not input_text:
+        return
+
+    style = args.style
+    custom_prompt = args.custom_prompt
+    
+    if args.menu:
+        style, custom_prompt = show_menu_with_custom_prompt()
+        if not style: return
+
+    rewritten, provider = perform_rewrite(input_text, style, args.model, custom_prompt)
+    
+    if rewritten:
+        if args.clipboard:
+            set_clipboard(rewritten)
+            show_notification("AI Rewrite", f"✓ Done with {provider}! Paste with ⌘V")
+        else:
+            sys.stdout.write(rewritten)
     else:
-         if args.clipboard:
-             set_clipboard(rewritten_text)
-             show_notification("AI Rewrite", "✓ Done! Paste with ⌘V")
-         else:
-             sys.stdout.write(rewritten_text)
+        if args.clipboard:
+            show_notification("AI Rewrite", "Failed to rewrite text.")
+        else:
+            sys.stdout.write(input_text)
 
 if __name__ == "__main__":
     main()

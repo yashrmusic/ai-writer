@@ -1,37 +1,125 @@
-#!/usr/bin/env python3
-"""
-AI Rewrite Menu Bar App
-One-click text rewriting from the menu bar.
-"""
+import os
+import sys
+import logging
+
+# Setup Logging IMMEDIATELY to catch import errors
+DEBUG_LOG = os.path.expanduser("~/.ai_rewrite_debug.log")
+logging.basicConfig(
+    filename=DEBUG_LOG,
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logging.info("--- App initialization started ---")
 
 import rumps
 import json
-import os
 import subprocess
 import time
+import threading
+import Quartz
+
+try:
+    import ai_rewrite
+    logging.info("ai_rewrite module imported successfully")
+except Exception as e:
+    logging.error(f"CRITICAL: Failed to import ai_rewrite: {e}")
+    # We can't proceed without ai_rewrite
+    sys.exit(1)
+
+def resource_path(relative_path):
+    """ Get absolute path to resource, works for dev and for PyInstaller """
+    try:
+        # PyInstaller creates a temp folder and stores path in _MEIPASS
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = os.path.abspath(".")
+
+    return os.path.join(base_path, relative_path)
+
+# Note: LSUIElement (Hide from Dock) is handled by the .spec info_plist
+
+def send_key_combination(key_code, mask):
+    """Send a native macOS key combination (e.g. Cmd+C)."""
+    src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    
+    # Key down
+    down = Quartz.CGEventCreateKeyboardEvent(src, key_code, True)
+    Quartz.CGEventSetFlags(down, mask)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+    
+    # Key up
+    up = Quartz.CGEventCreateKeyboardEvent(src, key_code, False)
+    Quartz.CGEventSetFlags(up, mask)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+
+def native_copy():
+    # 8 is 'c', kCGEventFlagMaskCommand is 1 << 20
+    send_key_combination(8, Quartz.kCGEventFlagMaskCommand)
+
+def native_paste():
+    # 9 is 'v'
+    send_key_combination(9, Quartz.kCGEventFlagMaskCommand)
 
 CONFIG_PATH = os.path.expanduser("~/.ai_rewrite_config.json")
-DEFAULT_MODEL = "gemini"
-SCRIPT_PATH = "/Users/yashrakhiani/.gemini/antigravity/scratch/ai_rewrite.py"
+# In bundle, history might be in the app or adjacent. Better to keep it in a stable place or relative.
+HISTORY_PATH = os.path.expanduser("~/.ai_rewrite_history.json")
+DEFAULT_MODEL = "groq"
+
+# Paths relative to the bundle root
+ICON_PATH = resource_path("assets/icon.png")
 
 class AIRewriteMenuBar(rumps.App):
     def __init__(self):
-        super(AIRewriteMenuBar, self).__init__("AI", quit_button=None)
+        super(AIRewriteMenuBar, self).__init__("AI", icon=ICON_PATH, quit_button=None)
         self.current_model = self.load_config()
+        self.model_status = {}
+        
+        # Define menu items as properties so we can reference them safely
+        self.btn_quick = rumps.MenuItem("⚡ Quick Fix", callback=self.quick_fix)
+        self.btn_pro = rumps.MenuItem("✨ Make Professional", callback=self.make_professional)
+        self.btn_coherent = rumps.MenuItem("📝 Make Coherent", callback=self.make_coherent)
+        self.btn_custom = rumps.MenuItem("✏️ Custom Instructions...", callback=self.custom_instructions)
+        
+        self.history_submenu = rumps.MenuItem("📋 Clipboard History")
+        self.model_label = rumps.MenuItem("Current Model: " + self.current_model.title())
+        
+        # Model selection items
+        self.items_model = {
+            "gemini": rumps.MenuItem("⚪ Gemini", callback=self.select_gemini),
+            "openai": rumps.MenuItem("⚪ OpenAI", callback=self.select_openai),
+            "claude": rumps.MenuItem("⚪ Claude", callback=self.select_claude),
+            "groq": rumps.MenuItem("⚪ Groq (Llama 3)", callback=self.select_groq),
+            "cohere": rumps.MenuItem("⚪ Cohere", callback=self.select_cohere)
+        }
+        
         self.menu = [
-            rumps.MenuItem("⚡ Quick Fix", callback=self.quick_fix),
-            rumps.MenuItem("✨ Make Professional", callback=self.make_professional),
-            rumps.MenuItem("📝 Make Coherent", callback=self.make_coherent),
-            rumps.MenuItem("✏️ Custom Instructions...", callback=self.custom_instructions),
-            None,  # Separator
-            rumps.MenuItem("Model: " + self.current_model.title(), callback=None),
-            rumps.MenuItem("  → Gemini", callback=self.select_gemini),
-            rumps.MenuItem("  → OpenAI", callback=self.select_openai),
-            rumps.MenuItem("  → Claude", callback=self.select_claude),
-            None,  # Separator
+            self.btn_quick,
+            self.btn_pro,
+            self.btn_coherent,
+            self.btn_custom,
+            None,
+            self.history_submenu,
+            None,
+            self.model_label,
+            self.items_model["gemini"],
+            self.items_model["openai"],
+            self.items_model["claude"],
+            self.items_model["groq"],
+            self.items_model["cohere"],
+            None,
+            rumps.MenuItem("🔄 Update & Test Keys", callback=self.update_keys),
+            rumps.MenuItem("📜 View Full History", callback=self.view_history),
+            None,
             rumps.MenuItem("Quit", callback=rumps.quit_application)
         ]
-        self.update_menu_checkmarks()
+        
+        try:
+            self.update_menu_checkmarks()
+            self.update_clipboard_menu()
+            # Trigger background check using CACHED keys (lightweight)
+            self._bg_test_keys(force_refresh=False)
+        except Exception as e:
+            logging.error(f"Startup tasks failed: {e}")
     
     def load_config(self):
         try:
@@ -49,9 +137,21 @@ class AIRewriteMenuBar(rumps.App):
         self.update_menu_checkmarks()
     
     def update_menu_checkmarks(self):
-        self.menu["  → Gemini"].state = 1 if self.current_model == "gemini" else 0
-        self.menu["  → OpenAI"].state = 1 if self.current_model == "openai" else 0
-        self.menu["  → Claude"].state = 1 if self.current_model == "claude" else 0
+        # Update checkmarks on model items
+        for name, item in self.items_model.items():
+            item.state = 1 if self.current_model == name else 0
+        
+        self.model_label.title = "Current Model: " + self.current_model.title()
+
+    def _update_status_labels(self):
+        """Update model labels based on connectivity status."""
+        for model, status in self.model_status.items():
+            if model in self.items_model:
+                emoji = "🟢" if status == "Working" else "🔴"
+                item = self.items_model[model]
+                # Keep text part
+                clean_name = item.title[2:] if item.title[0] in ["⚪", "🟢", "🔴"] else item.title
+                item.title = f"{emoji} {clean_name}"
     
     def select_gemini(self, _):
         self.save_config("gemini")
@@ -61,26 +161,105 @@ class AIRewriteMenuBar(rumps.App):
     
     def select_claude(self, _):
         self.save_config("claude")
+        
+    def select_groq(self, _):
+        self.save_config("groq")
+
+    def select_cohere(self, _):
+        self.save_config("cohere")
     
     def _copy_process_paste(self, style, custom_prompt=None):
         """Copy selection, process with AI, paste result."""
-        # Step 1: Copy selected text
-        subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "c" using command down'], capture_output=True)
-        time.sleep(0.3)
-        
-        # Step 2: Process with AI
-        if custom_prompt:
-            # Write custom prompt to temp file
-            with open("/tmp/ai_custom_prompt.txt", "w") as f:
-                f.write(custom_prompt)
-            subprocess.run(["/usr/local/bin/python3", SCRIPT_PATH, "--clipboard", "--style", "custom", "--custom-prompt", custom_prompt], capture_output=True, text=True)
-        else:
-            subprocess.run(["/usr/local/bin/python3", SCRIPT_PATH, "--clipboard", "--style", style], capture_output=True, text=True)
-        
-        # Step 3: Paste result
-        time.sleep(0.2)
-        subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "v" using command down'], capture_output=True)
-    
+        def worker():
+            logging.info(f"Starting rewrite flow: style={style}")
+            
+            # Step 0: Small delay to let menu close and focus return to app
+            time.sleep(0.3)
+            
+            # Step 1: Copy selected text
+            try:
+                native_copy()
+                logging.info("Sent native Copy command.")
+            except Exception as e:
+                logging.error(f"Copy exception: {e}")
+                return
+
+            time.sleep(0.5)
+            
+            # Step 2: Get clipboard text
+            input_text = ai_rewrite.get_clipboard()
+            if not input_text:
+                logging.warning("No text found in clipboard.")
+                rumps.notification("AI Rewrite", "Nothing Found", "Select some text and try again.")
+                return
+            
+            logging.info(f"Processing input (len={len(input_text)}): '{input_text[:50]}...'")
+            
+            # Step 3: Process with AI
+            try:
+                rewritten, provider = ai_rewrite.perform_rewrite(
+                    input_text, 
+                    style=style, 
+                    model=self.current_model, 
+                    custom_prompt=custom_prompt
+                )
+                
+                if not rewritten:
+                    logging.warning("AI rewrite returned nothing.")
+                    rumps.notification("AI Rewrite", "Failed", "Check your keys with 'Update & Test Keys'.")
+                    return
+                
+                logging.info(f"AI processing complete with {provider}. Output: '{rewritten[:50]}...'")
+                
+                # Step 4: Set result and paste
+                ai_rewrite.set_clipboard(rewritten)
+                time.sleep(0.6) # Increased delay
+                native_paste()
+                logging.info("Sent native Paste command.")
+                rumps.notification("AI Rewrite", "✓ Done", f"Rewritten using {provider.title()}.")
+                self.update_clipboard_menu()
+                
+            except Exception as e:
+                logging.error(f"AI execution exception: {e}")
+                rumps.alert("Execution Error", str(e))
+
+        # Run in background to keep UI alive
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_clipboard_menu(self):
+        """Populate the Clipboard History submenu."""
+        try:
+            items = []
+            if os.path.exists(ai_rewrite.HISTORY_PATH):
+                with open(ai_rewrite.HISTORY_PATH, "r") as f:
+                    history = json.load(f)
+                    seen = set()
+                    count = 0
+                    for entry in history:
+                        text = entry.get("rewritten", "").strip()
+                        if text and text not in seen:
+                            seen.add(text)
+                            display_text = (text[:40] + '...') if len(text) > 40 else text
+                            menu_item = rumps.MenuItem(display_text, callback=self._copy_history_item)
+                            menu_item.full_text = text
+                            items.append(menu_item)
+                            count += 1
+                        if count >= 10: break
+            
+            if not items:
+                items.append(rumps.MenuItem("No history yet"))
+            
+            self.history_submenu.update(items)
+            
+        except Exception as e:
+            logging.error(f"Failed to update clipboard menu: {e}")
+
+    def _copy_history_item(self, sender):
+        """Copy historical item back to clipboard."""
+        if hasattr(sender, 'full_text'):
+            ai_rewrite.set_clipboard(sender.full_text)
+            rumps.notification("AI Rewrite", "Copied", "Text copied back to clipboard.")
+
     def quick_fix(self, _):
         """Quick grammar and coherence fix."""
         self._copy_process_paste("coherent")
@@ -95,27 +274,52 @@ class AIRewriteMenuBar(rumps.App):
     
     def custom_instructions(self, _):
         """Show dialog for custom instructions."""
-        # Copy first
-        subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "c" using command down'], capture_output=True)
-        time.sleep(0.3)
-        
-        # Show dialog for custom prompt
+        # Show dialog for custom prompt (using ai_rewrite's helper)
         try:
-            result = subprocess.check_output([
-                'osascript', '-e',
-                'tell application "System Events" to display dialog "What should I do with this text?" default answer "" with title "AI Rewrite" buttons {"Cancel", "Go"} default button "Go"'
-            ], text=True, stderr=subprocess.STDOUT)
+            native_copy()
+            time.sleep(0.3)
+            # Use ai_rewrite's dialog helper
+            style, custom_prompt = ai_rewrite.show_menu_with_custom_prompt()
+            if style:
+                self._copy_process_paste(style, custom_prompt)
+        except Exception as e:
+            logging.error(f"Custom instructions error: {e}")
             
-            # Extract the answer
-            if "text returned:" in result:
-                custom_prompt = result.split("text returned:")[1].strip()
-                if custom_prompt:
-                    # Process with custom prompt
-                    subprocess.run(["/usr/local/bin/python3", SCRIPT_PATH, "--clipboard", "--style", "custom", "--custom-prompt", custom_prompt], capture_output=True, text=True)
-                    time.sleep(0.2)
-                    subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "v" using command down'], capture_output=True)
-        except:
-            pass
+    def view_history(self, _):
+        """Open history file."""
+        if os.path.exists(ai_rewrite.HISTORY_PATH):
+            subprocess.run(['open', ai_rewrite.HISTORY_PATH])
+        else:
+            rumps.alert("No history found yet.")
+
+    def update_keys(self, _):
+        """Run the key discovery and test suite with force refresh."""
+        rumps.notification("AI Rewrite", "Testing Keys", "Probing Gopass for working API keys...")
+        self._bg_test_keys(show_alert=True, force_refresh=True)
+
+    def _bg_test_keys(self, show_alert=False, force_refresh=False):
+        def worker():
+            try:
+                # Use force_refresh only when explicitly requested (e.g. via 'Update & Test Keys')
+                report = ai_rewrite.test_all_keys(force_refresh=force_refresh)
+                
+                self.model_status = report
+                self._update_status_labels()
+                self.update_menu_checkmarks() # Refresh checkmarks for new labels
+                
+                if show_alert:
+                    working = [k for k, v in report.items() if v == "Working"]
+                    failed = [k for k, v in report.items() if v != "Working"]
+                    msg = f"Working: {', '.join(working) if working else 'None'}\n"
+                    if failed:
+                        msg += f"Failed: {', '.join(failed)}"
+                    rumps.alert("Key Test Report", msg)
+            except Exception as e:
+                logging.error(f"Key test failed: {e}")
+                if show_alert:
+                    rumps.alert("Error", f"Failed to run key test: {e}")
+        
+        threading.Thread(target=worker, daemon=True).start()
 
 if __name__ == "__main__":
     AIRewriteMenuBar().run()
